@@ -17,6 +17,7 @@ on:
 
 permissions:
   contents: read
+  actions: read  # the deploy job's wait step lists this run's artifacts
   pages: write
   id-token: write
 
@@ -27,14 +28,14 @@ concurrency:
 env:
   GH_TOKEN: ${{ github.token }}
 
+# Two jobs, as in GitHub's own Pages template: GitHub sometimes takes a moment to list a just-uploaded artifact, and
+# deploy-pages failed with "No artifacts named github-pages" when it ran in the same job straight after the upload.
+# A separate job also means "Re-run failed jobs" retries only the deploy.
 jobs:
-  deploy:
+  build:
     # Only deploy for a workflow_run trigger if collect actually succeeded; always deploy for the other triggers.
     if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v7
 
@@ -57,9 +58,29 @@ jobs:
           <p>Redirecting to <a href="dashboard/">the dashboard</a>.</p>
           HTML
 
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      # Wait (up to about a minute) until GitHub lists the artifact, rather than let deploy-pages fail on the delay.
+      - name: Wait for the artifact to be listed
+        run: |
+          for _ in $(seq 12); do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+                --jq '.artifacts[].name' | grep -qx github-pages; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::the github-pages artifact still isn't listed for this run; re-run the failed jobs later"
+          exit 1
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
